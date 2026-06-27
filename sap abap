@@ -1,0 +1,743 @@
+REPORT zrfi_cust_vend.
+
+
+
+INCLUDE <icon>.
+TABLES: sscrfields, zcust_vend.
+
+"----------------------------------------------------------------------*
+" Data Structures
+"----------------------------------------------------------------------*
+TYPES: BEGIN OF ty_excel,
+         type           TYPE char1,
+         name           TYPE char80,
+         address_id     TYPE zcust_vend-addressid,
+         address        TYPE char220,
+         certificate_id TYPE char20,
+         phone_number   TYPE char15,
+       END OF ty_excel.
+
+TYPES: BEGIN OF ty_display,
+         type          TYPE char1,
+         name          TYPE char80,
+         addressid     TYPE char18,
+         address       TYPE char220,
+         certificateid TYPE char20,
+         phonenumber   TYPE char15,
+         status        TYPE char50,
+         row_color     TYPE char4, " Used by ALV Layout for row coloring
+       END OF ty_display.
+
+TYPES: BEGIN OF ty_amounts,
+         addressid TYPE char18,
+         name      TYPE char80,
+         so_val    TYPE p DECIMALS 2,
+         bil_val   TYPE p DECIMALS 2,
+         del_val   TYPE p DECIMALS 2,
+         last_date TYPE d,
+         days_diff TYPE i,
+       END OF ty_amounts.
+
+TYPES: BEGIN OF ty_docs,
+         doc_num  TYPE vbeln,
+         doc_type TYPE char4,
+         net_wr   TYPE netwr,
+         status   TYPE char20,
+         color    TYPE char4,
+         pdf_icon TYPE icon_d,
+       END OF ty_docs.
+
+DATA: lt_main_data  TYPE TABLE OF zcust_vend,
+      lt_popup_docs TYPE TABLE OF ty_docs.
+
+"----------------------------------------------------------------------*
+" Selection Screen Layout
+"----------------------------------------------------------------------*
+SELECTION-SCREEN BEGIN OF BLOCK b0 WITH FRAME TITLE TEXT-b01.
+  PARAMETERS: p_test AS CHECKBOX DEFAULT 'X' USER-COMMAND uc MODIF ID f1.
+
+  PARAMETERS: p_dtmp  RADIOBUTTON GROUP r1 USER-COMMAND uc DEFAULT 'X',
+              p_upl   RADIOBUTTON GROUP r1,
+              p_dcus  RADIOBUTTON GROUP r1,
+              p_dven  RADIOBUTTON GROUP r1,
+              p_del   RADIOBUTTON GROUP r1.
+SELECTION-SCREEN END OF BLOCK b0.
+
+SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE TEXT-b02.
+  PARAMETERS: p_file  TYPE rlgrap-filename MODIF ID f1.
+
+  " Display Customer Block
+  SELECT-OPTIONS: s_cname FOR zcust_vend-name       MODIF ID f2 LOWER CASE,
+                  s_addid FOR zcust_vend-addressid  MODIF ID f2.
+
+  " Display Vendor Block
+  SELECT-OPTIONS: s_vname FOR zcust_vend-name       MODIF ID f3 LOWER CASE,
+                  s_vnum  FOR zcust_vend-addressid  MODIF ID f3.
+
+  " Delete Block
+  PARAMETERS:     p_dcust TYPE zcust_vend-addressid MODIF ID f4,
+                  p_dvend TYPE zcust_vend-addressid MODIF ID f4.
+SELECTION-SCREEN END OF BLOCK b1.
+
+"----------------------------------------------------------------------*
+" Screen Events & Search Helps
+"----------------------------------------------------------------------*
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_file.
+  CALL FUNCTION 'F4_FILENAME' IMPORTING file_name = p_file.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_cname-low.
+  PERFORM f4_help_field USING 'NAME' 'C' CHANGING s_cname-low.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_cname-high.
+  PERFORM f4_help_field USING 'NAME' 'C' CHANGING s_cname-high.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_vname-low.
+  PERFORM f4_help_field USING 'NAME' 'V' CHANGING s_vname-low.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_vname-high.
+  PERFORM f4_help_field USING 'NAME' 'V' CHANGING s_vname-high.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_addid-low.
+  PERFORM f4_help_field USING 'ADDRESSID' 'C' CHANGING s_addid-low.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_addid-high.
+  PERFORM f4_help_field USING 'ADDRESSID' 'C' CHANGING s_addid-high.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_vnum-low.
+  PERFORM f4_help_field USING 'ADDRESSID' 'V' CHANGING s_vnum-low.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR s_vnum-high.
+  PERFORM f4_help_field USING 'ADDRESSID' 'V' CHANGING s_vnum-high.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_dcust.
+  PERFORM f4_help_field USING 'ADDRESSID' 'C' CHANGING p_dcust.
+
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_dvend.
+  PERFORM f4_help_field USING 'ADDRESSID' 'V' CHANGING p_dvend.
+
+AT SELECTION-SCREEN OUTPUT.
+  LOOP AT SCREEN.
+    CASE screen-group1.
+      WHEN 'F1'. screen-active = COND #( WHEN p_upl = 'X' THEN 1 ELSE 0 ).
+      WHEN 'F2'. screen-active = COND #( WHEN p_dcus = 'X' THEN 1 ELSE 0 ).
+      WHEN 'F3'. screen-active = COND #( WHEN p_dven = 'X' THEN 1 ELSE 0 ).
+      WHEN 'F4'. screen-active = COND #( WHEN p_del  = 'X' THEN 1 ELSE 0 ).
+    ENDCASE.
+    MODIFY SCREEN.
+  ENDLOOP.
+
+"----------------------------------------------------------------------*
+" Execution Logic Matrix
+"----------------------------------------------------------------------*
+START-OF-SELECTION.
+  IF p_test = 'X' AND p_upl = 'X'.
+    MESSAGE 'Running in Test Mode (Data will not be written to DB)' TYPE 'I'.
+  ENDIF.
+
+  CASE 'X'.
+    WHEN p_dtmp. PERFORM download_template.
+    WHEN p_upl.  PERFORM upload_execute.
+    WHEN p_dcus. PERFORM display USING 'C'.
+    WHEN p_dven. PERFORM display USING 'V'.
+    WHEN p_del.  PERFORM delete.
+  ENDCASE.
+
+"----------------------------------------------------------------------*
+" Processing Subroutines
+"----------------------------------------------------------------------*
+FORM upload_execute.
+  DATA: lt_int        TYPE TABLE OF alsmex_tabline,
+        lt_db         TYPE TABLE OF zcust_vend,
+        ls_db         TYPE zcust_vend,
+        lt_dsp        TYPE TABLE OF ty_display,
+        ls_dsp        TYPE ty_display,
+        lt_excel_data TYPE TABLE OF ty_excel,
+        ls_excel_line TYPE ty_excel,
+        lv_ins        TYPE i,
+        lv_upd        TYPE i,
+        lv_err        TYPE i.
+
+  IF p_file IS INITIAL.
+    MESSAGE 'Please select an Excel file before executing upload actions.' TYPE 'E'.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'ALSM_EXCEL_TO_INTERNAL_TABLE'
+    EXPORTING
+      filename    = p_file
+      i_begin_row = 2
+      i_begin_col = 1
+      i_end_row   = 99999
+      i_end_col   = 6
+    TABLES
+      intern      = lt_int
+    EXCEPTIONS
+      OTHERS      = 1.
+  IF sy-subrc <> 0.
+    MESSAGE 'Excel read error' TYPE 'E'.
+    RETURN.
+  ENDIF.
+
+  LOOP AT lt_int ASSIGNING FIELD-SYMBOL(<ls>).
+    CASE <ls>-col.
+      WHEN 1. ls_excel_line-type           = <ls>-value.
+      WHEN 2. ls_excel_line-name           = <ls>-value.
+      WHEN 3. ls_excel_line-address_id     = <ls>-value.
+      WHEN 4. ls_excel_line-address        = <ls>-value.
+      WHEN 5. ls_excel_line-certificate_id = <ls>-value.
+      WHEN 6. ls_excel_line-phone_number   = <ls>-value.
+    ENDCASE.
+
+    AT END OF row.
+      APPEND ls_excel_line TO lt_excel_data.
+      CLEAR ls_excel_line.
+    ENDAT.
+  ENDLOOP.
+
+  IF lt_excel_data IS INITIAL.
+    MESSAGE 'No data in Excel' TYPE 'E'.
+    RETURN.
+  ENDIF.
+
+  DATA: lt_existing_db TYPE SORTED TABLE OF zcust_vend WITH UNIQUE KEY type addressid.
+  SELECT type, addressid, created_on, created_at, created_by
+    FROM zcust_vend
+    FOR ALL ENTRIES IN @lt_excel_data
+    WHERE type = @lt_excel_data-type AND addressid = @lt_excel_data-address_id
+    INTO CORRESPONDING FIELDS OF TABLE @lt_existing_db.
+
+  LOOP AT lt_excel_data ASSIGNING FIELD-SYMBOL(<ls_data>).
+    CLEAR: ls_db, ls_dsp.
+
+    " Clean accidental blanks and create upper-case tracker for safe comparison
+    DATA(lv_val_type) = to_upper( <ls_data>-type ).
+    CONDENSE <ls_data>-certificate_id.
+
+    " Map basic data fields to display template layout row
+    ls_dsp-type          = <ls_data>-type.
+    ls_dsp-name          = <ls_data>-name.
+    ls_dsp-addressid     = <ls_data>-address_id.
+    ls_dsp-address       = <ls_data>-address.
+    ls_dsp-certificateid = <ls_data>-certificate_id.
+    ls_dsp-phonenumber   = <ls_data>-phone_number.
+
+    "----------------------------------------------------------------------*
+    " Business Validation Rules
+    "----------------------------------------------------------------------*
+    " Rule 1: Customer ('C' / 'c') must NOT have a certificate ID
+    IF lv_val_type = 'C' AND <ls_data>-certificate_id IS NOT INITIAL.
+      ls_dsp-row_color = 'C600'. " Bright Red Row Color
+      ls_dsp-status    = 'Error: Customer should not have Certificate ID'.
+      lv_err           = lv_err + 1.
+      APPEND ls_dsp TO lt_dsp.
+      CONTINUE. " Skip DB storage processing completely
+
+    " Rule 2: Vendor ('V' / 'v') MUST have a certificate ID
+    ELSEIF lv_val_type = 'V' AND <ls_data>-certificate_id IS INITIAL.
+      ls_dsp-row_color = 'C600'. " Bright Red Row Color
+      ls_dsp-status    = 'Error: Vendor must have Certificate ID'.
+      lv_err           = lv_err + 1.
+      APPEND ls_dsp TO lt_dsp.
+      CONTINUE. " Skip DB storage processing completely
+    ENDIF.
+
+    " If validation checks clear without triggering continue, mark row Green
+    ls_dsp-row_color = 'C500'. " Bright Green Row Color
+
+    READ TABLE lt_existing_db ASSIGNING FIELD-SYMBOL(<ls_exist>)
+      WITH KEY type = <ls_data>-type addressid = <ls_data>-address_id.
+
+    ls_db-mandt         = sy-mandt.
+    ls_db-type          = <ls_data>-type.
+    ls_db-addressid     = <ls_data>-address_id.
+    ls_db-name          = <ls_data>-name.
+    ls_db-address       = <ls_data>-address.
+    ls_db-certificateid = <ls_data>-certificate_id.
+    ls_db-phonenumber   = <ls_data>-phone_number.
+    ls_db-deletion_ind  = ''.
+
+    IF sy-subrc = 0.
+      ls_db-created_on = <ls_exist>-created_on.
+      ls_db-created_at = <ls_exist>-created_at.
+      ls_db-created_by = <ls_exist>-created_by.
+      ls_db-changed_on = sy-datum.
+      ls_db-changed_at = sy-uzeit.
+      ls_db-changed_by = sy-uname.
+      lv_upd = lv_upd + 1.
+      ls_dsp-status = 'Updated Successfully'.
+    ELSE.
+      ls_db-created_on = sy-datum.
+      ls_db-created_at = sy-uzeit.
+      ls_db-created_by = sy-uname.
+      ls_db-changed_on = sy-datum.
+      ls_db-changed_at = sy-uzeit.
+      ls_db-changed_by = sy-uname.
+      lv_ins = lv_ins + 1.
+      ls_dsp-status = 'Added Successfully'.
+    ENDIF.
+
+    APPEND ls_db  TO lt_db.
+    APPEND ls_dsp TO lt_dsp.
+  ENDLOOP.
+
+  "----------------------------------------------------------------------*
+  " Save / Message Routing Handler
+  "----------------------------------------------------------------------*
+  IF p_test = 'X'.
+    LOOP AT lt_dsp ASSIGNING FIELD-SYMBOL(<ls_p>) WHERE row_color <> 'C600'.
+      <ls_p>-status = |[TEST] { <ls_p>-status }|.
+    ENDLOOP.
+    MESSAGE |[TEST] Verified. { lv_ins } to add, { lv_upd } to update, { lv_err } errors.| TYPE 'S'.
+  ELSE.
+    IF lt_db IS NOT INITIAL.
+      MODIFY zcust_vend FROM TABLE lt_db.
+      IF sy-subrc = 0.
+        COMMIT WORK.
+        MESSAGE |Processed. (Added: { lv_ins }, Updated: { lv_upd }, Errors: { lv_err })| TYPE 'S'.
+      ELSE.
+        ROLLBACK WORK.
+        MESSAGE 'Upload components database failure' TYPE 'E'.
+        RETURN.
+      ENDIF.
+    ELSEIF lv_err > 0.
+      MESSAGE |No data saved. All { lv_err } rows failed structural validation rules.| TYPE 'E'.
+    ENDIF.
+  ENDIF.
+
+  " ALV Output Configuration Setup
+  DATA: ls_layout TYPE slis_layout_alv,
+        lt_fcat   TYPE slis_t_fieldcat_alv,
+        ls_fcat   TYPE slis_fieldcat_alv.
+
+  " CRITICAL LINK: Connect layout engine color mapper to internal data field
+  ls_layout-info_fieldname = 'ROW_COLOR'.
+
+  DEFINE append_col.
+    clear ls_fcat.
+    ls_fcat-fieldname = &1.
+    ls_fcat-seltext_m = &2.
+    ls_fcat-ddictxt   = 'M'.
+    if &3 is not initial.
+      ls_fcat-outputlen = &3.
+    endif.
+    append ls_fcat to lt_fcat.
+  END-OF-DEFINITION.
+
+  append_col 'TYPE'          'Type'           5.
+  append_col 'NAME'          'Name'           30.
+  append_col 'ADDRESSID'     'ID Number'      15.
+  append_col 'ADDRESS'       'Address'        25.
+  append_col 'CERTIFICATEID' 'Certificate ID' 20.
+  append_col 'PHONENUMBER'   'Phone Number'   15.
+  append_col 'STATUS'        'Status'         40.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      is_layout   = ls_layout
+      it_fieldcat = lt_fcat
+    TABLES
+      t_outtab    = lt_dsp.
+ENDFORM.
+
+FORM display USING iv_type TYPE char1.
+  REFRESH lt_main_data.
+
+  IF iv_type = 'C'.
+    SELECT * FROM zcust_vend INTO TABLE @lt_main_data
+      WHERE type = @iv_type
+        AND deletion_ind = ''
+        AND name      IN @s_cname
+        AND addressid IN @s_addid.
+  ELSEIF iv_type = 'V'.
+    SELECT * FROM zcust_vend INTO TABLE @lt_main_data
+      WHERE type = @iv_type
+        AND deletion_ind = ''
+        AND name      IN @s_vname
+        AND addressid IN @s_vnum.
+  ENDIF.
+
+  IF lt_main_data IS INITIAL.
+    MESSAGE 'No records found matching selection screen criteria.' TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+
+  DATA: lt_fcat TYPE slis_t_fieldcat_alv,
+        ls_fcat TYPE slis_fieldcat_alv.
+
+  DEFINE add_main_col.
+    clear ls_fcat.
+    ls_fcat-fieldname = &1.
+    ls_fcat-seltext_m = &2.
+    ls_fcat-ddictxt   = 'M'.
+    if &3 is not initial.
+      ls_fcat-hotspot = &3.
+    endif.
+    append ls_fcat to lt_fcat.
+  END-OF-DEFINITION.
+
+  add_main_col 'TYPE'          'Type'              ' '.
+  add_main_col 'NAME'          'Name'              ' '.
+
+  IF iv_type = 'C'.
+    add_main_col 'ADDRESSID'   'Customer Number'   'X'.
+  ELSE.
+    add_main_col 'ADDRESSID'   'Vendor Number'     'X'.
+  ENDIF.
+
+  add_main_col 'ADDRESS'       'Address'           ' '.
+  add_main_col 'CERTIFICATEID' 'Certificate ID'    ' '.
+  add_main_col 'PHONENUMBER'   'Phone Number'      ' '.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program       = sy-repid
+      i_callback_pf_status_set = 'SET_STATUS'
+      i_callback_user_command  = 'HANDLE_USER_COMMAND'
+      it_fieldcat              = lt_fcat
+    TABLES
+      t_outtab                 = lt_main_data.
+ENDFORM.
+
+"----------------------------------------------------------------------*
+" ALV Toolbar and Menu Status Interface
+"----------------------------------------------------------------------*
+FORM set_status USING rt_extab TYPE slis_t_extab.
+  SET PF-STATUS 'ZSTATUS'.
+ENDFORM.
+
+FORM handle_user_command USING r_ucomm LIKE sy-ucomm
+                               rs_selfield TYPE slis_selfield.
+  DATA: ls_selected LIKE LINE OF lt_main_data.
+
+  IF rs_selfield-tabindex > 0.
+    READ TABLE lt_main_data INTO ls_selected INDEX rs_selfield-tabindex.
+  ELSE.
+    MESSAGE 'Select a row from the ALV grid display first.' TYPE 'E'.
+    RETURN.
+  ENDIF.
+
+  CASE r_ucomm.
+    WHEN '&IC1'.
+      IF rs_selfield-fieldname = 'ADDRESSID'.
+        PERFORM call_bp_skipping_screens USING ls_selected-addressid.
+      ENDIF.
+    WHEN 'CALC'.
+      PERFORM show_calculated_amounts USING ls_selected.
+    WHEN 'SO'.
+      PERFORM show_documents USING ls_selected 'SO'.
+    WHEN 'INC'.
+      PERFORM show_documents USING ls_selected 'INV'.
+    WHEN 'DEL'.
+      PERFORM show_documents USING ls_selected 'DEL'.
+  ENDCASE.
+ENDFORM.
+
+"----------------------------------------------------------------------*
+" Secondary Popups & Navigation
+"----------------------------------------------------------------------*
+FORM call_bp_skipping_screens USING iv_customer TYPE zcust_vend-addressid.
+  DATA: lt_bdc TYPE TABLE OF bdcdata,
+        ls_bdc TYPE bdcdata.
+
+  ls_bdc-program  = 'SAPLBUS_LOCATOR'.
+  ls_bdc-dynpro   = '1000'.
+  ls_bdc-dynbegin = 'X'.
+  APPEND ls_bdc TO lt_bdc. CLEAR ls_bdc.
+
+  ls_bdc-fnam     = 'BUS_JOBL-SEARCH_PARTNER'.
+  ls_bdc-fval     = iv_customer.
+  APPEND ls_bdc TO lt_bdc. CLEAR ls_bdc.
+
+  CALL TRANSACTION 'BP' USING lt_bdc MODE 'E'.
+ENDFORM.
+
+FORM show_calculated_amounts USING ls_cust TYPE zcust_vend.
+  DATA: lt_calc TYPE TABLE OF ty_amounts,
+        ls_calc TYPE ty_amounts,
+        lt_fcat TYPE slis_t_fieldcat_alv,
+        ls_fcat TYPE slis_fieldcat_alv.
+
+  ls_calc-addressid = ls_cust-addressid.
+  ls_calc-name      = ls_cust-name.
+  ls_calc-so_val    = '450000.75'.
+  ls_calc-bil_val   = '390000.20'.
+  ls_calc-del_val   = '60000.55'.
+  ls_calc-last_date = sy-datum - 10.
+  ls_calc-days_diff = sy-datum - ls_calc-last_date.
+  APPEND ls_calc TO lt_calc.
+
+  DEFINE add_popup_col.
+    clear ls_fcat.
+    ls_fcat-fieldname = &1.
+    ls_fcat-seltext_m = &2.
+    ls_fcat-ddictxt   = 'M'.
+    append ls_fcat to lt_fcat.
+  END-OF-DEFINITION.
+
+  add_popup_col 'ADDRESSID' 'Number'.
+  add_popup_col 'NAME'      'Name'.
+  add_popup_col 'SO_VAL'    'Sales Order Value'.
+  add_popup_col 'BIL_VAL'   'Billing Value'.
+  add_popup_col 'DEL_VAL'   'Delivery Value'.
+  add_popup_col 'LAST_DATE' 'Last Order Date'.
+  add_popup_col 'DAYS_DIFF' 'Days Elapsed'.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_grid_title          = 'Predefined Calculated Amounts'
+      it_fieldcat           = lt_fcat
+      i_screen_start_column = 15
+      i_screen_start_line   = 5
+      i_screen_end_column   = 110
+      i_screen_end_line     = 15
+    TABLES
+      t_outtab              = lt_calc.
+ENDFORM.
+
+FORM show_documents USING ls_cust TYPE zcust_vend
+                         iv_mode TYPE char3.
+  DATA: ls_doc    TYPE ty_docs,
+        lt_fcat   TYPE slis_t_fieldcat_alv,
+        ls_fcat   TYPE slis_fieldcat_alv,
+        ls_layout TYPE slis_layout_alv,
+        lv_title  TYPE char70.
+
+  REFRESH lt_popup_docs.
+  ls_layout-info_fieldname = 'COLOR'.
+
+  CASE iv_mode.
+    WHEN 'SO'.
+      ls_doc-doc_num  = '10005829'.
+      ls_doc-doc_type = 'OR'.
+      ls_doc-net_wr   = '25000.00'.
+      ls_doc-status   = 'Open'.
+      ls_doc-color    = 'C300'.
+    WHEN 'INV'.
+      ls_doc-doc_num  = '90038211'.
+      ls_doc-doc_type = 'F2'.
+      ls_doc-net_wr   = '32450.75'.
+      ls_doc-status   = 'Cleared'.
+      ls_doc-color    = 'C500'.
+    WHEN 'DEL'.
+      ls_doc-doc_num  = '80029311'.
+      ls_doc-doc_type = 'LF'.
+      ls_doc-net_wr   = '0.00'.
+      ls_doc-status   = 'Shipped'.
+      ls_doc-color    = 'C100'.
+  ENDCASE.
+
+  ls_doc-pdf_icon = icon_pdf.
+  APPEND ls_doc TO lt_popup_docs.
+
+  DEFINE add_doc_col.
+    clear ls_fcat.
+    ls_fcat-fieldname = &1.
+    ls_fcat-seltext_m = &2.
+    ls_fcat-ddictxt   = 'M'.
+    append ls_fcat to lt_fcat.
+  END-OF-DEFINITION.
+
+  add_doc_col 'DOC_NUM'  'Document ID'.
+  add_doc_col 'DOC_TYPE' 'Type'.
+  add_doc_col 'NET_WR'   'Net Value'.
+  add_doc_col 'STATUS'   'Processing Status'.
+
+  CLEAR ls_fcat.
+  ls_fcat-fieldname = 'PDF_ICON'.
+  ls_fcat-seltext_m = 'PDF Attachment'.
+  ls_fcat-ddictxt   = 'M'.
+  ls_fcat-hotspot   = 'X'.
+  APPEND ls_fcat TO lt_fcat.
+
+  lv_title = |Documents for Item: { ls_cust-addressid }|.
+
+  CALL FUNCTION 'REUSE_ALV_GRID_DISPLAY'
+    EXPORTING
+      i_callback_program       = sy-repid
+      i_callback_user_command  = 'HANDLE_POPUP_CLICK'
+      i_grid_title             = lv_title
+      is_layout                = ls_layout
+      it_fieldcat              = lt_fcat
+      i_screen_start_column    = 20
+      i_screen_start_line      = 6
+      i_screen_end_column      = 100
+      i_screen_end_line        = 14
+    TABLES
+      t_outtab                 = lt_popup_docs.
+ENDFORM.
+
+"----------------------------------------------------------------------*
+" Secondary Popup Interactive Action Router
+"----------------------------------------------------------------------*
+FORM handle_popup_click USING r_ucomm LIKE sy-ucomm
+                             rs_selfield TYPE slis_selfield.
+
+  DATA: lv_filepath TYPE string,
+        lt_pdf_text TYPE TABLE OF char1024,
+        lt_pdf_data TYPE TABLE OF solix,
+        lv_len      TYPE i,
+        ls_target   TYPE ty_docs,
+        lv_pdf_line TYPE char1024.
+
+  IF r_ucomm = '&IC1' AND rs_selfield-fieldname = 'PDF_ICON'.
+
+    IF rs_selfield-tabindex > 0.
+      READ TABLE lt_popup_docs INTO ls_target INDEX rs_selfield-tabindex.
+    ENDIF.
+
+    cl_gui_frontend_services=>get_desktop_directory(
+      CHANGING
+        desktop_directory = lv_filepath
+      EXCEPTIONS
+        OTHERS            = 1 ).
+
+    IF sy-subrc <> 0 OR lv_filepath IS INITIAL.
+      lv_filepath = 'C:\Temp'.
+    ENDIF.
+
+    lv_filepath = |{ lv_filepath }\\Document_{ ls_target-doc_num }.pdf|.
+
+    APPEND '%PDF-1.4' TO lt_pdf_text.
+    APPEND '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj' TO lt_pdf_text.
+    APPEND '2 0 obj << /Type /Pages /Kids [ 3 0 R ] /Count 1 >> endobj' TO lt_pdf_text.
+    APPEND '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [ 0 0 595 842 ] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj' TO lt_pdf_text.
+    APPEND '4 0 obj << /Length 200 >> stream' TO lt_pdf_text.
+
+    lv_pdf_line = |BT /F1 18 Tf 50 750 Td (SAP ALV Interactive Document Extract) Tj ET|.
+    APPEND lv_pdf_line TO lt_pdf_text.
+
+    lv_pdf_line = |BT /F1 12 Tf 50 700 Td (Document Number: { ls_target-doc_num }) Tj ET|.
+    APPEND lv_pdf_line TO lt_pdf_text.
+
+    lv_pdf_line = |BT /F1 12 Tf 50 675 Td (Document Category: { ls_target-doc_type }) Tj ET|.
+    APPEND lv_pdf_line TO lt_pdf_text.
+
+    lv_pdf_line = |BT /F1 12 Tf 50 650 Td (Net Amount: USD { ls_target-net_wr }) Tj ET|.
+    APPEND lv_pdf_line TO lt_pdf_text.
+
+    lv_pdf_line = |BT /F1 12 Tf 50 625 Td (Processing Status: { ls_target-status }) Tj ET|.
+    APPEND lv_pdf_line TO lt_pdf_text.
+
+    APPEND 'endstream endobj' TO lt_pdf_text.
+    APPEND '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj' TO lt_pdf_text.
+    APPEND 'xref' TO lt_pdf_text.
+    APPEND '0 6' TO lt_pdf_text.
+    APPEND '0000000000 65535 f' TO lt_pdf_text.
+    APPEND '0000000009 00000 n' TO lt_pdf_text.
+    APPEND '0000000056 00000 n' TO lt_pdf_text.
+    APPEND '0000000111 00000 n' TO lt_pdf_text.
+    APPEND '0000000241 00000 n' TO lt_pdf_text.
+    APPEND '0000000550 00000 n' TO lt_pdf_text.
+    APPEND 'trailer << /Size 6 /Root 1 0 R >> startxref 615 %%EOF' TO lt_pdf_text.
+
+    CALL FUNCTION 'SCMS_TEXT_TO_BINARY'
+      IMPORTING
+        output_length = lv_len
+      TABLES
+        text_tab      = lt_pdf_text
+        binary_tab    = lt_pdf_data
+      EXCEPTIONS
+        OTHERS        = 1.
+
+    cl_gui_frontend_services=>gui_download(
+      EXPORTING
+        filename     = lv_filepath
+        filetype     = 'BIN'
+        bin_filesize = lv_len
+      CHANGING
+        data_tab     = lt_pdf_data
+      EXCEPTIONS
+        OTHERS       = 1 ).
+
+    IF sy-subrc = 0.
+      cl_gui_frontend_services=>execute(
+        EXPORTING
+          document               = lv_filepath
+        EXCEPTIONS
+          OTHERS                 = 1 ).
+    ELSE.
+      MESSAGE 'Failed to download PDF attachment payload' TYPE 'E'.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+"----------------------------------------------------------------------*
+" Base Maintenance Functions
+"----------------------------------------------------------------------*
+FORM delete.
+  DATA: lv_type TYPE char1, lv_id TYPE char18.
+  IF p_dcust IS INITIAL AND p_dvend IS INITIAL.
+    MESSAGE 'Provide either a Customer Number or Vendor Number' TYPE 'E'.
+    RETURN.
+  ENDIF.
+
+  IF p_dcust IS NOT INITIAL.
+    lv_type = 'C'. lv_id = p_dcust.
+  ELSE.
+    lv_type = 'V'. lv_id = p_dvend.
+  ENDIF.
+
+  UPDATE zcust_vend
+     SET deletion_ind = 'X', changed_on = @sy-datum, changed_at = @sy-uzeit, changed_by = @sy-uname
+   WHERE type = @lv_type AND addressid = @lv_id AND deletion_ind = ''.
+
+  IF sy-subrc = 0.
+    COMMIT WORK. MESSAGE 'Marked for Deletion successfully' TYPE 'S'.
+  ELSE.
+    MESSAGE 'Record not found or already deleted' TYPE 'E'.
+  ENDIF.
+ENDFORM.
+
+FORM download_template.
+  DATA: lt_header   TYPE TABLE OF string,
+        lv_filename TYPE string, lv_path TYPE string, lv_fullpath TYPE string.
+
+  APPEND 'Type,Name,Address id,Address,Certificate id,Phone number' TO lt_header.
+
+  cl_gui_frontend_services=>file_save_dialog(
+    EXPORTING default_file_name = 'Upload_Template.csv'
+              default_extension = 'csv'
+              file_filter       = 'CSV Files (.csv)|.csv'
+    CHANGING  filename          = lv_filename
+              path              = lv_path
+              fullpath          = lv_fullpath
+    EXCEPTIONS OTHERS           = 1 ).
+  IF sy-subrc <> 0 OR lv_fullpath IS INITIAL. RETURN. ENDIF.
+
+  cl_gui_frontend_services=>gui_download(
+    EXPORTING filename = lv_fullpath filetype = 'ASC'
+    CHANGING data_tab = lt_header EXCEPTIONS OTHERS = 1 ).
+  IF sy-subrc = 0. MESSAGE 'Template successfully saved!' TYPE 'S'. ENDIF.
+ENDFORM.
+
+FORM f4_help_field USING iv_fieldname TYPE fieldname
+                          iv_type      TYPE char1
+                 CHANGING cv_value     TYPE any.
+
+  TYPES: BEGIN OF ty_f4_value,
+           type      TYPE char1,
+           addressid TYPE char18,
+           name      TYPE char80,
+         END OF ty_f4_value.
+
+  DATA: lt_values TYPE TABLE OF ty_f4_value, lt_return TYPE TABLE OF ddshretval.
+
+  SELECT type, addressid, name FROM zcust_vend
+    INTO CORRESPONDING FIELDS OF TABLE @lt_values
+    WHERE type = @iv_type AND deletion_ind = ''.
+
+  CALL FUNCTION 'F4IF_INT_TABLE_VALUE_REQUEST'
+    EXPORTING
+      retfield  = iv_fieldname
+      value_org = 'S'
+    TABLES
+      value_tab  = lt_values
+      return_tab = lt_return
+    EXCEPTIONS
+      OTHERS     = 1.
+
+  IF sy-subrc = 0 AND lt_return IS NOT INITIAL.
+    READ TABLE lt_return ASSIGNING FIELD-SYMBOL(<ls_ret>) INDEX 1.
+    IF sy-subrc = 0. cv_value = <ls_ret>-fieldval. ENDIF.
+  ENDIF.
+ENDFORM..
